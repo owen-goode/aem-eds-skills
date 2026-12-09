@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "aem": {
+      "url": "https://mcp.adobeaemcloud.com/adobe/mcp/aem"
+    },
+    "adobe-express-developer": {
+      "command": "npx",
+      "args": ["@adobe/express-developer-mcp@latest", "--yes"]
+    }
+  }
+}
