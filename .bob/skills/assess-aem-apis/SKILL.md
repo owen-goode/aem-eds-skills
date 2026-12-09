@@ -5,7 +5,7 @@ description: Use when the user wants to assess, audit, or inventory API calls, b
 
 # Assess AEM API Calls for Edge Delivery Services (EDS) Compatibility
 
-This skill audits an AEM codebase to identify backend and frontend API calls, custom servlets, external integrations, and server-side dynamic dependencies that are not natively supported in Edge Delivery Services (EDS), and provides remediation architectures.
+This skill audits an AEM codebase to identify backend and frontend API calls, custom servlets, external integrations, dispatcher/CDN proxies, and server-side dynamic dependencies that are not natively supported in Edge Delivery Services (EDS), and provides remediation architectures.
 
 ---
 
@@ -18,25 +18,47 @@ When assessing an AEM codebase for EDS:
 - **Custom Sling Servlets** (`/bin/*`, resource-type-bound endpoints) are not present on the EDS edge origin.
 - **Dynamic server-side data fetching** must be moved to client-side JS blocks, Adobe App Builder / Adobe I/O Runtime actions, Edge Workers, or API Mesh.
 - **Authenticated/Secret-bearing integrations** cannot simply be moved to client-side JS; they require serverless middleware (App Builder) to protect credentials.
+- **Dispatcher / CDN proxy rules** (`ProxyPass`, `ProxyPassMatch`, `/renders`) do not exist on EDS and must be re-created at the CDN layer or in API Mesh.
+
+---
+
+## Step 0: Scope the Scan
+
+Large AEM projects contain tens of thousands of build artifacts. Scope every search before running it.
+
+1. **Discover modules** from the root `pom.xml` `<modules>` list. Typical modules: `core`, `ui.apps`, `ui.config`, `ui.content`, `ui.frontend`, `dispatcher`, `all`. Record which exist.
+2. **Search only source directories**:
+   - Java: `*/src/main/java` (exclude `src/test`)
+   - OSGi config: `ui.config/src`
+   - Frontend: `ui.frontend/src`, `ui.apps/src/**/clientlibs`
+   - HTL: `ui.apps/src/**/*.html`
+   - Dispatcher: `dispatcher/src`
+3. **Always exclude**: `target/`, `node_modules/`, `dist/`, `build/`, `.git/`, `*.min.js`, generated clientlib output, and `src/test`.
+4. **Record what was not scanned** (missing modules, excluded paths) and include it in the report under "Scan Coverage".
 
 ---
 
 ## Step 1: Scan for Backend Outbound API Calls & Integrations
 
-Use `grep` across the Java modules (e.g., `core/src/main/java`) to detect network clients, HTTP libraries, and external integrations:
+Use `grep` across the Java source directories from Step 0 to detect network clients, HTTP libraries, and external integrations:
 
 1. **HTTP Client Libraries & Connections**:
-   - Apache HTTP Client: `HttpClient`, `CloseableHttpClient`, `HttpClients.createDefault`, `HttpGet`, `HttpPost`, `HttpRequest`
+   - Apache HTTP Client: `HttpClient`, `CloseableHttpClient`, `HttpClients.createDefault`, `HttpGet`, `HttpPost`, `HttpRequest`, `HttpClientBuilderFactory`
    - Java Standard: `HttpURLConnection`, `java.net.http.HttpClient`, `URL.openConnection`
    - Third-party HTTP clients: `OkHttpClient`, `RestTemplate`, `WebClient`, `Unirest`, `Retrofit`, `AsyncHttpClient`
-   - Adobe/Cloud SDKs: `com.adobe.cq.*`, `com.adobe.granite.*`, Target SDKs, Analytics/AEP APIs
+   - Cloud / marketing SDKs that call remote services: `com.adobe.target`, `com.adobe.analytics`, `com.adobe.aep`, `io.adobe`, and vendor SDK imports (payment, search, CRM, email).
+   - **Do not treat `com.adobe.cq.*` or `com.adobe.granite.*` imports as outbound calls.** They are internal AEM APIs and produce false positives. Only flag them if the surrounding code makes a remote call.
 
 2. **OSGi Configurations & Secret Endpoints**:
-   - Use `grep` in `ui.config` and Java `@ObjectClassDefinition` / `@AttributeDefinition` for parameters like `endpoint`, `url`, `api.key`, `apiKey`, `secret`, `token`, `serviceUrl`, `host`.
+   - In `ui.config` and Java `@ObjectClassDefinition` / `@AttributeDefinition`, look for keys matching `endpoint|serviceUrl|api[._-]?key|secret|token|password|clientId|clientSecret`.
+   - Also look for config **values** matching `https?://`. Ignore `localhost`, licence headers, and XML namespaces.
+   - A bare key such as `url` or `host` is only a finding when its value or usage points at an external service.
 
 3. **Background & Event-Driven Network Tasks**:
    - Schedulers & Jobs: `@Component(service = { Runnable.class, JobConsumer.class })`, Sling Jobs making remote calls.
    - Resource Event Listeners: `ResourceChangeListener`, `EventHandler` triggering external webhooks/APIs.
+
+4. **Verify every hit.** Read the file and confirm the code actually makes a network call or touches credentials before recording a finding.
 
 ---
 
@@ -46,10 +68,12 @@ Find custom endpoints exposed by AEM that clients or external services currently
 
 1. **Sling Servlets**:
    - `grep` for `@SlingServletPaths`, `@SlingServletResourceTypes`, `extends SlingSafeMethodsServlet`, `extends SlingAllMethodsServlet`.
-   - Note the path (e.g., `/bin/myservice`) or resource type, methods supported (`GET`, `POST`, `PUT`, `DELETE`), and authentication requirements.
+   - Note the path (e.g., `/bin/myservice`) or resource type, methods supported (`GET`, `POST`, `PUT`, `DELETE`), extensions/selectors, and authentication requirements.
+   - Read the handler body. Record whether it calls external services, reads or writes the repository, or only returns static or demo content.
 
 2. **Sling Filters & Preprocessors**:
    - `grep` for `implements Filter`, `service.ranking`, intercepting requests or proxying external services.
+   - Record whether the filter changes the response, redirects, or authenticates, or only logs.
 
 3. **Exported Models & JSON Endpoints**:
    - `@Exporter(name = "jackson", extensions = "json")` or models exposing content fragment / live queries.
@@ -58,39 +82,77 @@ Find custom endpoints exposed by AEM that clients or external services currently
 
 ## Step 3: Scan Frontend & Client-side API Calls
 
-Use `grep` across `ui.frontend/src`, `ui.apps/src/.../clientlibs`, and JS/TS files for client-side API calls:
+Use `grep` across the frontend source directories from Step 0 (`ui.frontend/src`, `ui.apps/src/.../clientlibs`) with `include` limited to `*.js`, `*.ts`, `*.tsx`, `*.jsx`:
 
 1. **Client Fetch & AJAX**:
-   - `fetch(`, `axios`, `$.ajax`, `$.get`, `$.post`, `XMLHttpRequest`
+   - `fetch(`, `axios`, `$.ajax`, `$.get`, `$.post`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `navigator.sendBeacon`
    - Calls to local endpoints: `/bin/`, `/content/*.json`, `/graphql`, `.model.json`
    - Calls to third-party endpoints: CDNs, analytics, search engines (Algolia, Coveo), payment gateways, auth providers.
 
-2. **GraphQL Queries**:
+2. **Absolute URLs**:
+   - Search for `https?://` in JS/TS only, and in HTL for `<script src=` / `<link href=`.
+   - Ignore licence headers, `w3.org`, `schema.org`, `apache.org/licenses`, XML namespaces, and `data:` URIs.
+
+3. **GraphQL Queries**:
    - Search for `.graphql` files or `query ` / `mutation ` strings querying AEM Headless or external GraphQL schemas.
 
 ---
 
-## Step 4: Categorize & Evaluate EDS Compatibility
+## Step 4: Scan Dispatcher & CDN Proxy Rules
 
-For each detected API call, classify it into one of the following EDS compatibility tiers:
+Proxy rules expose or tunnel integrations without any Java or JS code. Search `dispatcher/src`:
+
+- `ProxyPass`, `ProxyPassMatch`, `ProxyRemote`, `RewriteRule .*\[P`, `/renders`, `LocationMatch` blocks pointing at external hosts or `${..._ENDPOINT}` variables.
+- Filter rules allowing custom paths: `/bin/*`, `/graphql/execute.json*`, `/api/*`.
+- Rewrite rules for GraphQL persisted queries, commerce endpoints, or external APIs.
+
+Record each external target. Stock archetype boilerplate (health probes, `/system/probes/*`, AEM-internal proxies) is not a finding. Commerce or GraphQL endpoints driven by environment variables are findings, and the variable values must be confirmed with the user.
+
+---
+
+## Step 5: Scan HTL for Server-Side Data Dependencies
+
+Tier 3 findings are found by following HTL into Java, not by searching Java alone.
+
+- `grep` `ui.apps/src/**/*.html` for `data-sly-use` and list every Java class, JS Use-API script, or template it references.
+- For each referenced Sling Model, read it and record: injected OSGi services (`@OSGiService`), resource or JCR queries, `PageManager`/`QueryBuilder` use, and any external calls.
+- Use `FindReferencingSymbols` on flagged services to see which components depend on them and assess migration impact.
+- Note HTL that relies on Core Component models (`com.adobe.cq.wcm.core.components.models.*`) and Experience Fragments. These have no direct EDS equivalent and are replaced with blocks, fragments, and the nav/footer documents.
+
+---
+
+## Step 6: Categorize & Evaluate EDS Compatibility
+
+For each detected item, classify it into one of the following tiers. If an item fits more than one tier, use the most restrictive one. Order of severity, highest first: Tier 5 and Tier 1 (credentials or server-side external calls), Tier 2, Tier 3, Tier 4. Tier 0 applies only when the item has no external effect at all. For example, a servlet that calls an external service is **Tier 1**, not Tier 2, and a client-side call that needs a secret is **Tier 5**, not Tier 4.
 
 | Tier | Classification | Description | Recommended EDS Architecture |
 |---|---|---|---|
+| **Tier 0: Benign / Non-functional** | Demo, log-only, or no-op code | Servlet, filter, listener, or scheduler with no external effect and no meaningful output (e.g. archetype samples that only log). | **Remove.** No migration needed. |
 | **Tier 1: Unsupported on EDS Origin** | Server-side Java HTTP Call | Outbound REST/SOAP call inside Sling Model or OSGi service. | Move to **Adobe App Builder (I/O Runtime)** action or client-side fetch in EDS block (if public & CORS enabled). |
-| **Tier 2: Inbound Custom Endpoint** | Custom Sling Servlet (`/bin/*`) | Custom backend logic hosted on AEM publish. | Move to **Adobe App Builder Action**, **Edge Worker (Fastly/Cloudflare)**, or **API Mesh**. |
+| **Tier 2: Inbound Custom Endpoint** | Custom Sling Servlet (`/bin/*`) or dispatcher proxy | Custom backend logic hosted on AEM publish, or an external API proxied at the dispatcher. | Move to **Adobe App Builder Action**, **Edge Worker (Fastly/Cloudflare)**, or **API Mesh**. |
 | **Tier 3: Dynamic Page Render Logic** | Sling Model JCR/Service querying | Synchronous data resolution during HTL render. | Replace with **EDS Block JavaScript** fetching structured JSON (e.g. EDS indexing spreadsheets or App Builder endpoint). |
 | **Tier 4: Client-side Public API** | Frontend `fetch`/AJAX to public REST | Browser calls public API (e.g. weather, maps). | Retain as **EDS Block client-side fetch**. Ensure CORS and CSP allow the domain. |
 | **Tier 5: Client-side Private / Secret API** | Frontend calling API requiring secrets | Browser calls needing API keys or OAuth tokens. | Route through an **App Builder Proxy Action** to keep credentials secret. |
 
+### EDS Readiness Rating
+
+Rate the project using only non-Tier-0 findings:
+
+| Rating | Criteria |
+|---|---|
+| **High** | No Tier 1, 2, or 5 findings. At most a few trivial Tier 3 models (no external services, no queries). |
+| **Medium** | Tier 2, 3, or 4 findings, but no Tier 1 or Tier 5 findings, and no credentials. |
+| **Low** | Any Tier 1 or Tier 5 finding, any finding that handles credentials, or Tier 2 findings that proxy authenticated external systems. |
+
+If a scan finds nothing in a category, say so explicitly ("0 outbound HTTP calls found") rather than omitting the category. A clean result still gets a rating with the reason stated.
+
 ---
 
-## Step 5: Generate the Assessment Report
+## Step 7: Generate the Assessment Report
 
 Persist the assessment report to disk inside a dedicated directory named after the target project, and present the structured summary to the user.
 
-### Commands to Create Report Directory & Output Report
-
-Run the following commands to detect the project name, create the project folder, and write the report file:
+### Commands to Resolve the Project Name & Create the Report Directory
 
 ```bash
 # 1. Resolve project name (pom.xml artifactId -> package.json name -> git root -> current directory name)
@@ -105,18 +167,12 @@ PROJECT_NAME=$(echo "${PROJECT_NAME}" | tr -dc '[:alnum:]-_')
 REPORT_DIR="reports/${PROJECT_NAME}"
 mkdir -p "${REPORT_DIR}"
 
-# 3. Write report to the project folder
+# 3. Report path
 REPORT_FILE="${REPORT_DIR}/aem-api-assessment.md"
-
-cat << 'EOF' > "${REPORT_FILE}"
-# AEM API & Integration Assessment Report
-
-**Project:** ${PROJECT_NAME}
-**Date:** $(date -u +"%Y-%m-%d %H:%M:%SZ")
-
-...
-EOF
+echo "${REPORT_FILE}"
 ```
+
+Then write the report to `${REPORT_FILE}` with the `write_file` tool, filling in the resolved project name and the current UTC date. Do not write the report through a quoted shell heredoc, because variables and `$(date)` would not be expanded.
 
 ---
 
@@ -125,22 +181,38 @@ EOF
 The generated report in `${REPORT_FILE}` must include:
 
 ### 1. Executive Summary
-- Total API integrations / endpoints identified.
-- Breakdown by category (Outbound Java calls, Inbound Servlets, Frontend AJAX, Schedulers/Listeners).
-- Overall EDS readiness rating.
+- Total API integrations / endpoints identified (excluding Tier 0).
+- Breakdown by category (Outbound Java calls, Inbound Servlets, Frontend AJAX, Schedulers/Listeners, Dispatcher proxies, HTL/Sling Model dependencies), including categories with zero findings.
+- Overall EDS readiness rating and the criteria that produced it.
 
-### 2. Detailed Inventory Table
+### 2. Scan Coverage
+- Modules scanned and modules not present.
+- Paths excluded (`target/`, `node_modules/`, tests).
+- Items that could not be verified (for example, environment-variable values in dispatcher config).
+
+### 3. Detailed Inventory Table
 Columns:
 - **Source Location / Class / File**: File path and line number.
-- **Type**: Outbound Backend, Inbound Servlet, Frontend Client, Scheduler.
+- **Type**: Outbound Backend, Inbound Servlet, Filter, Frontend Client, Scheduler, Listener, Dispatcher Proxy, Sling Model.
 - **Target / Endpoint**: URL, path, or 3rd-party service name.
 - **Protocol / Method**: REST (GET/POST), SOAP, GraphQL, WebSocket.
 - **Auth / Secrets**: API key, Bearer token, Basic Auth, none.
-- **EDS Compatibility**: Incompatible / Requires Serverless Middleware / Compatible in Block.
+- **Tier**: 0 to 5.
+- **EDS Compatibility**: Incompatible / Requires Serverless Middleware / Compatible in Block / Remove.
 
-### 3. Recommended EDS Target Architecture
+Example row:
+
+| Source | Type | Target | Protocol | Auth | Tier | EDS Compatibility |
+|---|---|---|---|---|---|---|
+| `core/.../servlets/SimpleServlet.java:40` | Inbound Servlet | `eds-tooling-test-site/components/page` (`.txt`) | GET | none | 0 | Remove |
+
+### 4. Related Blockers (Out of Scope)
+List, without assessing in depth, other EDS migration concerns noticed during the scan: HTL/component rendering, Experience Fragments, workflows, MSM/translation, forms, personalization (Target/ACS), and authenticated content.
+
+### 5. Recommended EDS Target Architecture
 Provide specific, actionable migration patterns:
 - How to replace custom Sling Servlets with Adobe App Builder microservices.
 - How to transform synchronous Sling Model backend calls into EDS client-side block scripts.
+- How to re-create dispatcher proxy rules at the CDN or in API Mesh.
 - How to manage API secrets and CORS with Adobe I/O Runtime.
 - Any indexing or content spreadsheet alternatives (e.g. EDS query indexes for content retrieval).
