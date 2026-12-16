@@ -106,15 +106,24 @@ Proxy rules expose or tunnel integrations without any Java or JS code. Search `d
 - Filter rules allowing custom paths: `/bin/*`, `/graphql/execute.json*`, `/api/*`.
 - Rewrite rules for GraphQL persisted queries, commerce endpoints, or external APIs.
 
-Record each external target. Stock archetype boilerplate (health probes, `/system/probes/*`, AEM-internal proxies) is not a finding. Commerce or GraphQL endpoints driven by environment variables are findings, and the variable values must be confirmed with the user.
+Record each external target. Stock archetype boilerplate (health probes, `/system/probes/*`, AEM-internal proxies) is not a finding.
+
+**Conditional rules.** Many proxies sit inside `<IfDefine NAME>` blocks or use `${VARIABLE}` targets. For each one, search `dispatcher/src` and any `.vars` / `Define` statements for where `NAME` is defined. Then record it with one of these statuses:
+- **Active**: `NAME` is defined in the project.
+- **Conditional**: `NAME` is not defined in the project and would be supplied by the deployment. Ask the user to confirm.
+- **Inactive**: the block is commented out or provably unreachable.
+
+Conditional findings are listed in the inventory with status "Conditional" and are not counted in the confirmed totals. They are still counted in the rating rules (see EDS Readiness Rating).
 
 ---
 
-## Step 5: Scan HTL for Server-Side Data Dependencies
+## Step 5: Scan HTL & Components for Server-Side Data Dependencies
 
 Tier 3 findings are found by following HTL into Java, not by searching Java alone.
 
 - `grep` `ui.apps/src/**/*.html` for `data-sly-use` and list every Java class, JS Use-API script, or template it references.
+- **Product-supplied references.** If a `data-sly-use` target (a `.js` Use-API script, template, or model) does not exist in the project, check the component's `sling:resourceSuperType` in its `.content.xml`. If it resolves to an AEM product or Core Component (for example `cq/experience-fragments/components/xfpage`), record it as "inherited from product, not scanned". Do not guess at its contents.
+- **Component inventory.** List every component under `ui.apps/src/**/components/` and read each `.content.xml` for `sling:resourceSuperType`. Most are thin proxies to Core Components. For each, record the Core Component and flag the ones that commonly depend on a backend: `form`, `search`, `embed`, `contentfragment`, `contentfragmentlist`, `list`, `navigation`, `languagenavigation`, `experiencefragment`, `pdfviewer`, `download`. These components have no `data-sly-use` in the project, so the `data-sly-use` search alone misses them.
 - For each referenced Sling Model, read it and record: injected OSGi services (`@OSGiService`), resource or JCR queries, `PageManager`/`QueryBuilder` use, and any external calls.
 - Use `FindReferencingSymbols` on flagged services to see which components depend on them and assess migration impact.
 - Note HTL that relies on Core Component models (`com.adobe.cq.wcm.core.components.models.*`) and Experience Fragments. These have no direct EDS equivalent and are replaced with blocks, fragments, and the nav/footer documents.
@@ -136,7 +145,7 @@ For each detected item, classify it into one of the following tiers. If an item 
 
 ### EDS Readiness Rating
 
-Rate the project using only non-Tier-0 findings:
+Rate the project using only non-Tier-0 findings, and count **Active** findings. Report the rating separately for **Conditional** findings: if the rating would be worse when they are included, state both, for example "High (Medium if the commerce proxies are active)".
 
 | Rating | Criteria |
 |---|---|
@@ -145,6 +154,8 @@ Rate the project using only non-Tier-0 findings:
 | **Low** | Any Tier 1 or Tier 5 finding, any finding that handles credentials, or Tier 2 findings that proxy authenticated external systems. |
 
 If a scan finds nothing in a category, say so explicitly ("0 outbound HTTP calls found") rather than omitting the category. A clean result still gets a rating with the reason stated.
+
+Mark the rating **provisional** when any of these apply: Conditional findings exist, product-supplied code could not be read, or flagged components from the Step 5 component inventory have not been checked for backend dependencies.
 
 ---
 
@@ -174,6 +185,8 @@ echo "${REPORT_FILE}"
 
 Then write the report to `${REPORT_FILE}` with the `write_file` tool, filling in the resolved project name and the current UTC date. Do not write the report through a quoted shell heredoc, because variables and `$(date)` would not be expanded.
 
+`reports/` is created relative to the **current workspace root**, not the assessed project. Tell the user the full path of the report. Do not add the report to git, and do not edit `.gitignore`, unless the user asks. Mention that `reports/` will appear as untracked if the workspace is a git repository.
+
 ---
 
 ## Report Structure & Contents
@@ -181,7 +194,7 @@ Then write the report to `${REPORT_FILE}` with the `write_file` tool, filling in
 The generated report in `${REPORT_FILE}` must include:
 
 ### 1. Executive Summary
-- Total API integrations / endpoints identified (excluding Tier 0).
+- Total API integrations / endpoints identified (excluding Tier 0), split into **confirmed** (Active) and **unconfirmed** (Conditional).
 - Breakdown by category (Outbound Java calls, Inbound Servlets, Frontend AJAX, Schedulers/Listeners, Dispatcher proxies, HTL/Sling Model dependencies), including categories with zero findings.
 - Overall EDS readiness rating and the criteria that produced it.
 
@@ -189,6 +202,8 @@ The generated report in `${REPORT_FILE}` must include:
 - Modules scanned and modules not present.
 - Paths excluded (`target/`, `node_modules/`, tests).
 - Items that could not be verified (for example, environment-variable values in dispatcher config).
+- Product-supplied code that was referenced but not readable (inherited via `sling:resourceSuperType`).
+- Components from the Step 5 inventory that were flagged as backend-dependent but not examined further.
 
 ### 3. Detailed Inventory Table
 Columns:
@@ -198,13 +213,14 @@ Columns:
 - **Protocol / Method**: REST (GET/POST), SOAP, GraphQL, WebSocket.
 - **Auth / Secrets**: API key, Bearer token, Basic Auth, none.
 - **Tier**: 0 to 5.
+- **Status**: Active / Conditional / Inactive (see Step 4). Use Active for everything that isn't a conditional dispatcher rule.
 - **EDS Compatibility**: Incompatible / Requires Serverless Middleware / Compatible in Block / Remove.
 
 Example row:
 
-| Source | Type | Target | Protocol | Auth | Tier | EDS Compatibility |
-|---|---|---|---|---|---|---|
-| `core/.../servlets/SimpleServlet.java:40` | Inbound Servlet | `eds-tooling-test-site/components/page` (`.txt`) | GET | none | 0 | Remove |
+| Source | Type | Target | Protocol | Auth | Tier | Status | EDS Compatibility |
+|---|---|---|---|---|---|---|---|
+| `core/.../servlets/SimpleServlet.java:40` | Inbound Servlet | `eds-tooling-test-site/components/page` (`.txt`) | GET | none | 0 | Active | Remove |
 
 ### 4. Related Blockers (Out of Scope)
 List, without assessing in depth, other EDS migration concerns noticed during the scan: HTL/component rendering, Experience Fragments, workflows, MSM/translation, forms, personalization (Target/ACS), and authenticated content.
